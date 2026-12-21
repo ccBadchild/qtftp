@@ -1,4 +1,4 @@
-/****************************************************************************
+﻿/****************************************************************************
 **
 ** Copyright (C) 2012 Digia Plc and/or its subsidiary(-ies).
 ** Contact: http://www.qt-project.org/legal
@@ -49,6 +49,8 @@
 
 #include "qcoreapplication.h"
 #include "qtcpsocket.h"
+#include "qsslsocket.h" // 引入 QSslSocket，用于实现 FTPS 控制连接和被动数据连接的 TLS 加密。
+#include "qsslconfiguration.h" // 引入 SSL 配置类，用于传递证书校验参数及控制连接的 TLS 会话。
 #include "qurlinfo.h"
 #include "qstringlist.h"
 #include "qregexp.h"
@@ -57,6 +59,7 @@
 #include "qhash.h"
 #include "qtcpserver.h"
 #include "qlocale.h"
+#include "qtextcodec.h" // 引入文本编解码器，用于优先解析UTF-8目录名称并在旧GBK服务器上执行兼容回退。
 
 QT_BEGIN_NAMESPACE
 
@@ -90,7 +93,9 @@ public:
     QString errorMessage() const;
     void clearError();
 
-    void connectToHost(const QString & host, quint16 port);
+    void connectToHost(const QString &host, quint16 port, bool useEncryption, // 发起被动数据连接，并由 useEncryption 决定是否执行 TLS 握手。
+                       const QSslConfiguration &sslConfiguration, // 接收控制连接的 SSL 配置及会话，保证数据连接能够复用同一会话。
+                       const QString &sslPeerName); // 保留原始服务器名称，避免使用 PASV 地址连接后证书主机名校验失败。
     int setupListener(const QHostAddress &address);
     void waitForConnection();
 
@@ -100,6 +105,7 @@ public:
     QByteArray readAll();
 
     void abortConnection();
+    void shutdown(); // 在协议对象析构前断开数据socket回调并关闭连接，防止成员销毁后仍响应断开信号
 
     static bool parseDir(const QByteArray &buffer, const QString &userName, QUrlInfo *info);
 
@@ -109,6 +115,7 @@ signals:
     void dataTransferProgress(qint64, qint64);
 
     void connectState(int);
+    void activity(); // 数据连接发生连接、读写或关闭活动时发出，用于刷新无活动超时计时器。
 
 private slots:
     void socketConnected();
@@ -131,6 +138,9 @@ private:
     qint64 bytesDone;
     qint64 bytesTotal;
     bool callWriteData;
+    bool encryptionEnabled; // 标记当前被动数据连接是否需要在 TCP 建连后继续完成 TLS 握手。
+    bool connectionEstablished; // 标记数据连接是否已完成必要的加密握手，用于区分正常关闭和建连失败。
+    bool errorReported; // 标记数据连接错误是否已经上报，防止 error 与 disconnected 信号重复结束命令。
 
     // If is_ba is true, ba is used; ba is never 0.
     // Otherwise dev is used; dev can be 0 or not.
@@ -155,9 +165,11 @@ class QFtpPI : public QObject
 
 public:
     QFtpPI(QObject *parent = 0);
+    ~QFtpPI(); // 显式控制析构顺序，确保命令字符串等成员销毁前所有socket回调均已停止
 
-    void connectToHost(const QString &host, quint16 port);
-
+    void connectToHost(const QString &host, quint16 port, QFtp::ConnectionMode mode); // 按明文、显式 TLS 或隐式 TLS 模式建立控制连接。
+    void setSslConfiguration(const QSslConfiguration &configuration) // 接收外部 SSL 配置，在控制连接握手前应用证书和校验设置。
+        { commandSocket.setSslConfiguration(configuration); } // 将配置写入控制 socket，后续数据连接会从该 socket 复制配置及 TLS 会话。
     bool sendCommands(const QStringList &cmds);
     bool sendCommand(const QString &cmd)
         { return sendCommands(QStringList(cmd)); }
@@ -182,12 +194,15 @@ signals:
 private slots:
     void hostFound();
     void connected();
+    void encrypted(); // 控制连接 TLS 握手完成时调用，继续隐式 FTPS 欢迎响应或显式 FTPS 连接完成流程。
     void connectionClosed();
     void delayedCloseFinished();
     void readyRead();
     void error(QAbstractSocket::SocketError);
 
     void dtpConnectState(int);
+    void restartOperationTimer(); // 在命令或数据传输仍有活动时重新启动 30 秒无活动计时。
+    void operationTimeout(); // 长时间无任何协议或数据活动时终止当前操作并向上层报告错误。
 
 private:
     // the states are modelled after the generalized state diagram of RFC 959,
@@ -197,7 +212,8 @@ private:
         Idle,
         Waiting,
         Success,
-        Failure
+        Failure, // 保留原有失败状态，并增加逗号以便继续列出加密握手状态。
+        Encrypting // 表示已收到 AUTH TLS 成功响应，正在等待控制连接 TLS 握手完成。
     };
 
     enum AbortState {
@@ -209,7 +225,10 @@ private:
     bool processReply();
     bool startNextCmd();
 
-    QTcpSocket commandSocket;
+    QSslSocket commandSocket; // 控制连接统一使用 QSslSocket，明文模式下其行为与 QTcpSocket 一致，加密模式下负责 TLS。
+    QTimer operationTimer; // 监控单次 FTP 操作的无活动时长，避免命令或下载永久处于等待状态。
+    QFtp::ConnectionMode ftpConnectionMode; // 保存当前控制连接的安全模式，指导 AUTH TLS 和隐式握手流程。
+    bool socketErrorReported; // 标记控制 socket 错误是否已经处理，避免断开信号造成重复错误通知。
     QString replyText;
     char replyCode[3];
     State state;
@@ -284,7 +303,10 @@ QFtpDTP::QFtpDTP(QFtpPI *p, QObject *parent) :
     socket(0),
     listener(this),
     pi(p),
-    callWriteData(false)
+    callWriteData(false), // 保留原有上传写状态初始化，并为新增的数据连接状态字段补齐初始值。
+    encryptionEnabled(false), // 默认使用明文数据连接，只有控制连接已启用 TLS 时才改为加密传输。
+    connectionEstablished(false), // 初始尚未建立数据连接，防止被动连接提前关闭被误判为正常传输结束。
+    errorReported(false) // 初始没有上报数据连接错误，允许第一次异常正常结束当前 FTP 命令。
 {
     clearData();
     listener.setObjectName(QLatin1String("QFtpDTP active state server"));
@@ -310,15 +332,31 @@ void QFtpDTP::setBytesTotal(qint64 bytes)
     emit dataTransferProgress(bytesDone, bytesTotal);
 }
 
-void QFtpDTP::connectToHost(const QString & host, quint16 port)
+void QFtpDTP::connectToHost(const QString &host, quint16 port, bool useEncryption, // 建立被动数据连接，并根据控制连接状态决定是否启用 TLS。
+                            const QSslConfiguration &sslConfiguration, // 使用控制连接当前的 SSL 配置及会话，满足 FTPS 会话复用要求。
+                            const QString &sslPeerName) // 使用原始服务器名称校验证书，而不是使用 PASV 返回或转换后的 IP 地址。
 {
     bytesFromSocket.clear();
+    err.clear(); // 清除上一次数据连接的错误文本，避免旧错误影响本次下载或目录列表传输。
+    errorReported = false; // 重置错误上报标记，使本次连接的第一次异常能够正常通知协议状态机。
+    connectionEstablished = false; // 新连接尚未完成 TCP/TLS 建连，提前关闭必须按连接失败处理。
+    encryptionEnabled = useEncryption; // 记录是否启用 TLS，后续 connected 与 encrypted 信号据此决定何时开始传输命令。
 
     if (socket) {
         delete socket;
         socket = 0;
     }
-    socket = new QTcpSocket(this);
+
+    QSslSocket *sslSocket = 0; // 默认不创建 SSL socket，普通 FTP 仍沿用轻量的 QTcpSocket 数据通道。
+    if (encryptionEnabled) { // FTPS 模式需要加密数据通道，进入 SSL socket 创建与配置分支。
+        sslSocket = new QSslSocket(this); // 创建 TLS 数据 socket，并由当前 DTP 对象负责其生命周期。
+        sslSocket->setSslConfiguration(sslConfiguration); // 复制控制连接的 SSL 配置及会话票据，请求服务器复用同一 TLS 会话。
+        if (!sslPeerName.isEmpty()) // 仅在取得有效原始服务器名称时设置证书校验名称。
+            sslSocket->setPeerVerifyName(sslPeerName); // 使用控制连接的主机名验证证书，防止数据连接 IP 与证书名称不一致。
+        socket = sslSocket; // 将 SSL socket 保存到统一的数据 socket 指针，复用原有读写和关闭逻辑。
+    } else { // 普通 FTP 不需要 TLS，继续创建原来的明文数据 socket。
+        socket = new QTcpSocket(this); // 创建明文 TCP 数据连接，保持普通 FTP 的原有行为。
+    } // 结束数据 socket 类型选择与初始化分支。
 #ifndef QT_NO_BEARERMANAGEMENT
     //copy network session down to the socket
     socket->setProperty("_q_networksession", property("_q_networksession"));
@@ -329,8 +367,13 @@ void QFtpDTP::connectToHost(const QString & host, quint16 port)
     connect(socket, SIGNAL(error(QAbstractSocket::SocketError)), SLOT(socketError(QAbstractSocket::SocketError)));
     connect(socket, SIGNAL(disconnected()), SLOT(socketConnectionClosed()));
     connect(socket, SIGNAL(bytesWritten(qint64)), SLOT(socketBytesWritten(qint64)));
+    if (sslSocket) // 只有加密数据连接才需要额外监听 TLS 握手完成信号。
+        connect(sslSocket, SIGNAL(encrypted()), SLOT(socketConnected())); // TLS 握手完成后复用统一入口，此时才允许发送 RETR、LIST 等传输命令。
 
-    socket->connectToHost(host, port);
+    if (sslSocket) // 加密模式下使用同时完成 TCP 建连和 TLS 握手的连接接口。
+        sslSocket->connectToHostEncrypted(host, port); // 连接 PASV/EPSV 指定的数据端口，并使用已复制的控制会话执行 TLS 握手。
+    else // 明文模式下保持原来的普通 TCP 被动连接方式。
+        socket->connectToHost(host, port); // 直接连接服务器提供的数据端口，不执行任何 SSL 握手。
 }
 
 int QFtpDTP::setupListener(const QHostAddress &address)
@@ -465,6 +508,27 @@ void QFtpDTP::abortConnection()
     if (socket)
         socket->abort();
 }
+
+void QFtpDTP::shutdown() // 提供专用于析构阶段的数据通道关闭入口，避免正常abort流程受到额外信号断连影响。
+{ // 开始停止数据socket及监听器的全部回调活动。
+    if (socket) // 析构前仍可能存在正在关闭的数据socket，需要先切断其与DTP槽函数的全部连接。
+    { // 对已创建的数据socket执行信号隔离和立即关闭。
+        disconnect(socket, 0, this, 0); // 禁止abort触发readyRead/disconnected后再次访问即将销毁的协议命令字符串。
+        socket->abort(); // 立即释放底层连接，避免延迟关闭事件留到QFtp成员销毁之后。
+    } // 数据socket已停止向DTP发送任何后续通知。
+    listener.close(); // 同时停止主动模式监听器，确保析构后不会再接受新的数据连接。
+} // 数据通道已安全关闭，可以继续销毁协议对象成员。
+
+static QString _q_decodeFtpText(const QByteArray &bytes) // 将FTP服务器原始字节转换为Unicode，同时兼容现代UTF-8和旧GBK文件名。
+{ // 开始按UTF-8有效性选择正确的目录或响应文本解码方式。
+    QTextCodec *utf8Codec = QTextCodec::codecForName("UTF-8"); // 获取Qt内置UTF-8编解码器，用于处理FileZilla等现代服务器的中文文件名。
+    QTextCodec::ConverterState state; // 保存解码过程中的非法字符数量，避免把含替换字符的误解析结果当成有效UTF-8。
+    const QString utf8Text = utf8Codec->toUnicode(bytes.constData(), bytes.size(), &state); // 先严格尝试UTF-8解码，并记录字节序列是否合法。
+    if (state.invalidChars == 0) // 完整字节序列均为合法UTF-8时直接采用，纯ASCII名称也会在此返回。
+        return utf8Text; // 返回正确解码的UTF-8或ASCII文本，不再经过第二次编码转换。
+    QTextCodec *gbkCodec = QTextCodec::codecForName("GBK"); // UTF-8序列无效时准备兼容仍使用GBK编码的旧FTP服务器。
+    return gbkCodec ? gbkCodec->toUnicode(bytes) : utf8Text; // 优先按GBK恢复中文名称，极端缺少GBK编解码器时保留原UTF-8解析结果。
+} // 结束FTP原始文本的UTF-8优先、GBK回退解码。
 
 static void _q_fixupDateTime(QDateTime *dateTime)
 {
@@ -620,7 +684,7 @@ bool QFtpDTP::parseDir(const QByteArray &buffer, const QString &userName, QUrlIn
     if (buffer.isEmpty())
         return false;
 
-    QString bufferStr = QString::fromLatin1(buffer).trimmed();
+    QString bufferStr = _q_decodeFtpText(buffer).trimmed(); // 使用UTF-8优先、GBK回退的方式解析目录行，避免中文文件名在LIST阶段乱码。
 
     // Unix style FTP servers
     QRegExp unixPattern(QLatin1String("^([\\-dl])([a-zA-Z\\-]{9,9})\\s+\\d+\\s+(\\S*)\\s+"
@@ -644,7 +708,14 @@ bool QFtpDTP::parseDir(const QByteArray &buffer, const QString &userName, QUrlIn
 
 void QFtpDTP::socketConnected()
 {
+    if (encryptionEnabled) { // 加密数据连接的 connected 信号只代表 TCP 已连接，还必须确认 TLS 状态。
+        QSslSocket *sslSocket = qobject_cast<QSslSocket *>(socket); // 将通用数据 socket 转换为 SSL socket，以读取实际加密状态。
+        if (!sslSocket || !sslSocket->isEncrypted()) // TCP 已连接但 TLS 握手尚未完成时不能提前发送 FTP 传输命令。
+            return; // 等待 encrypted 信号再次进入该函数，避免服务器在数据通道未就绪时收到 RETR 或 LIST。
+    } // 结束加密握手状态检查。
+    connectionEstablished = true; // 到达这里表示明文 TCP 或加密 TLS 均已完全就绪，之后关闭可按传输结束处理。
     bytesDone = 0;
+    emit activity(); // 数据连接完全建立属于有效活动，刷新操作计时器并允许后续传输继续执行。
 #if defined(QFTPDTP_DEBUG)
     qDebug("QFtpDTP::connectState(CsConnected)");
 #endif
@@ -656,6 +727,7 @@ void QFtpDTP::socketReadyRead()
     if (!socket)
         return;
 
+    emit activity(); // 收到数据说明传输仍在推进，刷新无活动计时器，避免大文件下载被固定时长误中断。
     if (pi->currentCommand().isEmpty()) {
         socket->close();
 #if defined(QFTPDTP_DEBUG)
@@ -685,7 +757,7 @@ void QFtpDTP::socketReadyRead()
                 // does not exist, but rather write a text to the data socket
                 // -- try to catch these cases
                 if (line.endsWith("No such file or directory\r\n"))
-                    err = QString::fromLatin1(line);
+                    err = _q_decodeFtpText(line); // 与目录名称使用相同解码规则，保证服务器返回的中文错误文本可读。
             }
         }
     } else {
@@ -725,12 +797,19 @@ void QFtpDTP::socketReadyRead()
 
 void QFtpDTP::socketError(QAbstractSocket::SocketError e)
 {
+    // FTP 数据连接通过对端关闭标记传输结束，因此 RemoteHostClosedError 不应被当作下载失败重复上报。
+    if (e == QTcpSocket::RemoteHostClosedError || errorReported) // 正常对端关闭交给 disconnected 处理，已上报的错误则直接忽略。
+        return; // 阻止正常 EOF 或重复错误破坏现有连接关闭与命令完成流程。
+
+    errorReported = true; // 记录第一次真实错误，后续 disconnected 不再重复发送连接失败状态。
+    err = socket ? socket->errorString() : QFtp::tr("Data connection failed"); // 保存具体 socket 错误，供协议层生成明确的下载失败原因。
     if (e == QTcpSocket::HostNotFoundError) {
 #if defined(QFTPDTP_DEBUG)
         qDebug("QFtpDTP::connectState(CsHostNotFound)");
 #endif
         emit connectState(QFtpDTP::CsHostNotFound);
-    } else if (e == QTcpSocket::ConnectionRefusedError) {
+    } else { // 除主机查找失败外的连接拒绝、TLS 握手失败及其他网络错误都统一作为数据连接失败上报。
+        // 原实现只处理两种 socket 错误，其余错误会遗留 PASV 等待标记，导致下载永久无响应。
 #if defined(QFTPDTP_DEBUG)
         qDebug("QFtpDTP::connectState(CsConnectionRefused)");
 #endif
@@ -740,11 +819,26 @@ void QFtpDTP::socketError(QAbstractSocket::SocketError e)
 
 void QFtpDTP::socketConnectionClosed()
 {
-    if (!is_ba && data.dev) {
-        clearData();
-    }
+    if (!socket) // 数据 socket 可能已被中止操作释放，此时没有可读数据也没有可上报的连接。
+        return; // 空指针情况下直接退出，避免关闭信号晚于对象清理时发生崩溃。
 
-    bytesFromSocket = socket->readAll();
+    // 先读取 TLS 解密缓冲区中随 EOF 一起到达的剩余数据，避免文件尾部或目录列表末尾丢失。
+    if (socket->bytesAvailable() && !pi->currentCommand().isEmpty()) // 仅在仍有可读数据且当前传输命令有效时调用统一接收逻辑。
+        socketReadyRead(); // 复用 readyRead 处理流程，将尾部数据写入目标设备或触发上层读取。
+    bytesFromSocket = socket->readAll(); // 保存关闭后仍未被上层取走的数据，保证 get 完成后 readAll 仍能读取完整内容。
+
+    if (!is_ba && data.dev) // 直接写入外部 QIODevice 的下载在连接关闭后不再需要保留设备指针。
+        clearData(); // 清除设备关联，防止后续信号继续访问已结束传输的设备。
+
+    emit activity(); // 数据连接关闭会推动 226 响应处理，属于有效协议活动，需要刷新计时器。
+    if (!connectionEstablished && !errorReported) { // 如果连接尚未完成 TCP/TLS 建连就关闭，且尚未报告错误，则按建连失败处理。
+        errorReported = true; // 标记建连失败已经上报，避免后续错误信号再次结束同一命令。
+        err = QFtp::tr("Data connection closed before it was established"); // 给出明确的提前关闭原因，便于定位服务器或 TLS 握手问题。
+        emit connectState(QFtpDTP::CsConnectionRefused); // 通知协议状态机退出 PASV/EPSV 等待并向上层报告失败。
+        return; // 建连失败已完成通知，不再发送代表正常传输结束的 CsClosed。
+    } // 结束数据连接提前关闭处理。
+    if (errorReported) // 若错误已经通过 socketError 上报，则关闭信号只负责资源收尾。
+        return; // 抑制重复 CsClosed，防止同一失败被再次解释为正常完成。
 #if defined(QFTPDTP_DEBUG)
     qDebug("QFtpDTP::connectState(CsClosed)");
 #endif
@@ -754,6 +848,7 @@ void QFtpDTP::socketConnectionClosed()
 void QFtpDTP::socketBytesWritten(qint64 bytes)
 {
     bytesDone += bytes;
+    emit activity(); // 上传数据持续写入也说明操作正常推进，刷新无活动计时器以避免误报超时。
 #if defined(QFTPDTP_DEBUG)
     qDebug("QFtpDTP::bytesWritten(%lli)", bytesDone);
 #endif
@@ -765,6 +860,12 @@ void QFtpDTP::socketBytesWritten(qint64 bytes)
 void QFtpDTP::setupSocket()
 {
     socket = listener.nextPendingConnection();
+    if (!socket) // 主动模式监听器可能在新连接信号后无法取得有效连接，需要防止空指针访问。
+        return; // 没有挂起连接时直接退出，等待后续连接或操作超时处理。
+    errorReported = false; // 新接受的主动数据连接重置错误标记，避免沿用上一次连接状态。
+    connectionEstablished = true; // nextPendingConnection 返回的 socket 已完成 TCP 建连，其关闭应按传输结束处理。
+    encryptionEnabled = false; // 当前实现仅对被动 FTPS 数据连接启用 TLS，主动明文 FTP 不执行 SSL 握手。
+    bytesFromSocket.clear(); // 清空旧连接的缓存数据，防止不同文件或目录列表之间混入残留字节。
     socket->setObjectName(QLatin1String("QFtpDTP Active state socket"));
     connect(socket, SIGNAL(connected()), SLOT(socketConnected()));
     connect(socket, SIGNAL(readyRead()), SLOT(socketReadyRead()));
@@ -792,6 +893,8 @@ QFtpPI::QFtpPI(QObject *parent) :
     transferConnectionExtended(true),
     dtp(this),
     commandSocket(0),
+    ftpConnectionMode(QFtp::PlainText), // 默认使用普通 FTP，只有调用方显式选择 FTPS 模式时才执行 TLS 相关流程。
+    socketErrorReported(false), // 初始没有控制 socket 错误，允许连接阶段的第一次异常正常上报。
     state(Begin), abortState(None),
     currentCmd(QString()),
     waitForDtpToConnect(false),
@@ -802,6 +905,8 @@ QFtpPI::QFtpPI(QObject *parent) :
             SLOT(hostFound()));
     connect(&commandSocket, SIGNAL(connected()),
             SLOT(connected()));
+    connect(&commandSocket, SIGNAL(encrypted()), // 监听控制连接 TLS 握手完成事件，不能用 TCP connected 代替加密就绪状态。
+            SLOT(encrypted())); // 握手完成后进入统一处理函数，分别衔接显式和隐式 FTPS 的后续协议步骤。
     connect(&commandSocket, SIGNAL(disconnected()),
             SLOT(connectionClosed()));
     connect(&commandSocket, SIGNAL(readyRead()),
@@ -811,17 +916,51 @@ QFtpPI::QFtpPI(QObject *parent) :
 
     connect(&dtp, SIGNAL(connectState(int)),
              SLOT(dtpConnectState(int)));
-}
+    connect(&dtp, SIGNAL(activity()), // 将数据通道的连接、读写和关闭活动传递给控制协议层。
+             SLOT(restartOperationTimer())); // 每次数据活动都刷新计时器，使超时表示真正无响应而不是文件传输总时长。
 
-void QFtpPI::connectToHost(const QString &host, quint16 port)
-{
+    operationTimer.setSingleShot(true); // 使用单次计时器，每次有效活动重新启动，超时后只触发一次错误处理。
+    connect(&operationTimer, SIGNAL(timeout()), SLOT(operationTimeout())); // 超时后进入统一退出逻辑，中止卡住的操作并通知上层。
+} // 结束协议解释器构造及新增 TLS、超时信号连接。
+
+QFtpPI::~QFtpPI() // 在C++按逆序销毁成员之前主动停止全部网络回调，保证协议状态在整个析构过程中有效。
+{ // 开始按控制连接、数据连接和定时器的顺序执行安全收尾。
+    operationTimer.stop(); // 停止析构期间的操作超时回调，避免对象销毁过程中再次进入错误处理。
+    disconnect(&commandSocket, 0, this, 0); // 切断控制socket到协议层的回调，防止abort在成员析构时访问已释放状态。
+    disconnect(&dtp, 0, this, 0); // 切断DTP到协议层的连接状态通知，避免析构过程中推进或结束FTP命令。
+    dtp.shutdown(); // 在currentCmd等成员销毁前断开并关闭数据socket，消除延迟disconnected导致的悬空访问。
+    commandSocket.abort(); // 最后关闭控制连接，此后不会再向当前协议对象发送任何回调。
+} // 所有异步回调均已隔离，允许C++继续按成员逆序完成对象销毁。
+
+void QFtpPI::connectToHost(const QString &host, quint16 port, QFtp::ConnectionMode mode) // 按指定安全模式建立控制连接，并重置上次连接遗留的协议状态。
+{ // 开始初始化并发起指定模式的控制连接。
+    ftpConnectionMode = mode; // 保存本次连接模式，后续欢迎响应和 TLS 握手完成处理均依据该值选择流程。
+    socketErrorReported = false; // 清除旧连接的错误上报标记，确保新连接失败时能够正常结束 ConnectToHost 命令。
+    state = Begin; // 协议状态回到初始阶段，等待服务器欢迎响应或隐式 TLS 握手结果。
+    abortState = None; // 清除旧连接的中止状态，避免历史 ABOR 流程干扰本次登录和下载。
+    currentCmd.clear(); // 清空上次正在执行的原始 FTP 命令，防止新连接误沿用旧命令状态。
+    pendingCommands.clear(); // 清空协议层未执行命令，避免旧连接的命令被发送到新服务器。
+    replyText.clear(); // 清除上次未处理完的服务器响应，防止响应拼接造成解析错误。
+    waitForDtpToConnect = false; // 重置被动数据连接等待标记，避免新连接在发送命令前就被旧标记阻塞。
+    waitForDtpToClose = false; // 重置数据关闭等待标记，确保新连接能够正常处理控制响应。
+    if (ftpConnectionMode != QFtp::PlainText) { // 只有 FTPS 需要保存并复用 TLS 会话，普通 FTP 不修改 SSL 默认配置。
+        QSslConfiguration configuration = commandSocket.sslConfiguration(); // 取得调用方已设置的 SSL 配置，在其基础上调整会话选项。
+        configuration.setSslOption(QSsl::SslOptionDisableSessionSharing, false); // 启用 TLS 会话共享，使数据连接能够使用控制连接协商出的会话。
+        configuration.setSslOption(QSsl::SslOptionDisableSessionPersistence, false); // 启用会话持久化，确保 Qt 保存可传递给被动数据连接的会话票据。
+        commandSocket.setSslConfiguration(configuration); // 在握手前写回配置，保证控制连接成功后能够取得有效会话。
+    } // 结束 FTPS 会话共享与持久化配置。
+    restartOperationTimer(); // 从发起连接开始监控无活动时长，覆盖 DNS、TCP、TLS 及欢迎响应等待阶段。
+
     emit connectState(QFtp::HostLookup);
 #ifndef QT_NO_BEARERMANAGEMENT
     //copy network session down to the socket & DTP
     commandSocket.setProperty("_q_networksession", property("_q_networksession"));
     dtp.setProperty("_q_networksession", property("_q_networksession"));
 #endif
-    commandSocket.connectToHost(host, port);
+    if (ftpConnectionMode == QFtp::ImplicitTls) // 隐式 FTPS 要求在读取任何 FTP 明文响应前先完成 TLS 握手。
+        commandSocket.connectToHostEncrypted(host, port); // 建立 TCP 后立即启动 TLS 客户端握手，加密就绪后再处理服务器欢迎响应。
+    else // 明文 FTP 和显式 FTPS 都先建立普通 TCP 控制连接。
+        commandSocket.connectToHost(host, port); // 显式 FTPS 将在收到 220 欢迎响应后发送 AUTH TLS，普通 FTP 则直接登录。
 }
 
 /*
@@ -838,6 +977,7 @@ bool QFtpPI::sendCommands(const QStringList &cmds)
         return false;
 
     if (commandSocket.state() != QTcpSocket::ConnectedState || state!=Idle) {
+        operationTimer.stop(); // 未连接错误会立即结束当前操作，因此不再保留无活动超时计时。
         emit error(QFtp::NotConnected, QFtp::tr("Not connected"));
         return true; // there are no pending commands
     }
@@ -849,9 +989,12 @@ bool QFtpPI::sendCommands(const QStringList &cmds)
 
 void QFtpPI::clearPendingCommands()
 {
+    operationTimer.stop(); // 清空命令表示当前操作已终止，必须同步停止超时，避免空操作误报。
     pendingCommands.clear();
     dtp.abortConnection();
     currentCmd.clear();
+    waitForDtpToConnect = false; // 清除数据建连等待标记，确保错误处理后状态机不再被旧 PASV 状态阻塞。
+    waitForDtpToClose = false; // 清除数据关闭等待标记，允许后续错误或新操作正常处理控制响应。
     state = Idle;
 }
 
@@ -868,6 +1011,7 @@ void QFtpPI::abort()
     qDebug("QFtpPI send: ABOR");
 #endif
     commandSocket.write("ABOR\r\n", 6);
+    restartOperationTimer(); // ABOR 发出后开始等待服务器响应，同时刷新计时器防止中止流程永久等待。
 
     if (currentCmd.startsWith(QLatin1String("STOR ")))
         dtp.abortConnection();
@@ -886,14 +1030,38 @@ void QFtpPI::connected()
 #endif
     // try to improve performance by setting TCP_NODELAY
     commandSocket.setSocketOption(QAbstractSocket::LowDelayOption, 1);
+    restartOperationTimer(); // TCP 已建立但 TLS 或欢迎响应仍可能等待，因此刷新并继续监控后续连接活动。
 
-    emit connectState(QFtp::Connected);
-}
+    // connectToHostEncrypted 会先发出 TCP connected，再执行 TLS 握手，因此隐式 FTPS 必须等待 encrypted 才能报告已连接。
+    if (ftpConnectionMode != QFtp::ImplicitTls) // 明文 FTP 和显式 FTPS 在 TCP 建连后保持原有的 Connected 状态通知。
+        emit connectState(QFtp::Connected); // 通知上层 TCP 控制连接已经建立，显式 FTPS 的 AUTH TLS 将由欢迎响应处理继续触发。
+} // 结束 TCP 控制连接建立处理。
+
+void QFtpPI::encrypted() // 控制连接 TLS 握手完成后调用，衔接两种 FTPS 模式各自不同的后续流程。
+{ // 开始处理控制通道加密就绪事件。
+    restartOperationTimer(); // TLS 握手完成属于有效连接活动，刷新等待欢迎响应或连接完成命令的计时器。
+    if (ftpConnectionMode == QFtp::ImplicitTls && state == Begin) { // 隐式 FTPS 在初始阶段完成握手后，才向上层报告控制连接已建立。
+        emit connectState(QFtp::Connected); // 发出 Connected 状态，随后继续等待服务器通过加密通道发送 220 欢迎响应。
+    } else if (state == Encrypting) { // 显式 FTPS 收到 234 后进入 Encrypting，握手完成即代表 AUTH TLS 升级成功。
+        // AUTH TLS 升级完成后服务器不会再次发送 220 欢迎响应，因此这里直接结束 ConnectToHost 命令。
+        state = Idle; // 控制协议恢复到空闲状态，允许上层继续发送 USER、PASS 等登录命令。
+        currentCmd.clear(); // 清除内部 AUTH TLS 命令，避免它被误认为上层排队的下一条命令。
+        operationTimer.stop(); // 连接即将正常完成，先停止计时；若上层立即排队登录命令，会重新启动计时。
+        emit finished(QFtp::tr("Connected to host %1").arg(commandSocket.peerName())); // 完成 ConnectToHost 并触发后续登录流程。
+    } // 结束显式或隐式 FTPS 握手完成分支。
+} // 结束控制连接 TLS 握手完成处理。
 
 void QFtpPI::connectionClosed()
 {
+    const bool reportError = !socketErrorReported // 只有尚未通过 error 槽上报过错误时，才考虑在 disconnected 中补充失败通知。
+            && !currentCmd.startsWith(QLatin1String("QUIT")) // 正常 QUIT 导致的关闭不属于失败，不生成错误完成状态。
+            && (state != Idle || !currentCmd.isEmpty() || !pendingCommands.isEmpty()); // 仅在仍有连接流程、执行中命令或待执行命令时报告异常断开。
+    socketErrorReported = true; // 记录本次关闭已经处理，防止随后的 socket error 再重复通知上层。
+    operationTimer.stop(); // 控制连接已经断开，不再需要通过超时结束当前操作。
     commandSocket.close();
     emit connectState(QFtp::Unconnected);
+    if (reportError) // 若关闭发生在有效命令执行期间且不是正常 QUIT，则必须显式结束该命令。
+        emit error(QFtp::NotConnected, QFtp::tr("Connection closed by remote host")); // 上报未连接错误，避免命令在 disconnected 后永久处于未完成状态。
 }
 
 void QFtpPI::delayedCloseFinished()
@@ -903,19 +1071,58 @@ void QFtpPI::delayedCloseFinished()
 
 void QFtpPI::error(QAbstractSocket::SocketError e)
 {
-    if (e == QTcpSocket::HostNotFoundError) {
+    if (socketErrorReported) // disconnected 或其他 socket 事件已经处理过本次错误时不重复执行错误收尾。
+        return; // 直接忽略重复错误，避免同一命令收到多次 commandFinished。
+    socketErrorReported = true; // 标记当前连接错误已进入处理流程。
+    operationTimer.stop(); // socket 已返回明确错误，立即停止无活动计时器。
+
+    if (e == QTcpSocket::RemoteHostClosedError // 服务器关闭控制连接时，需要区分正常退出和传输中的异常断开。
+            && currentCmd.startsWith(QLatin1String("QUIT"))) { // 正在执行 QUIT 时，对端关闭属于可接受的正常退出结果。
+        state = Idle; // 恢复正常空闲状态，结束协议层退出流程。
+        currentCmd.clear(); // 清除 QUIT 命令，防止关闭完成后仍被当作执行中命令。
+        pendingCommands.clear(); // 退出后不再执行任何剩余控制命令。
         emit connectState(QFtp::Unconnected);
-        emit error(QFtp::HostNotFound,
-                    QFtp::tr("Host %1 not found").arg(commandSocket.peerName()));
+        emit finished(QFtp::tr("Connection closed")); // 将 QUIT 后的正常断开按成功完成通知上层。
+        return; // 正常退出处理完毕，不再进入通用错误映射。
+    } // 结束 QUIT 对端正常关闭分支。
+
+    const bool operationInProgress = state != Idle || !currentCmd.isEmpty() // 判断错误发生时是否存在需要显式结束的连接流程或当前命令。
+            || !pendingCommands.isEmpty(); // 待执行命令非空同样表示操作未完成，不能只更新连接状态而遗漏错误通知。
+    QFtp::Error ftpError = QFtp::UnknownError; // 默认将所有未单独分类的 SSL 和网络错误映射为 UnknownError。
+    QString errorText = commandSocket.errorString(); // 保留 Qt 提供的原始错误描述，便于诊断 TLS 握手及系统网络问题。
+    if (e == QTcpSocket::HostNotFoundError) { // 单独处理 DNS 或主机解析失败，保持 QFtp 原有错误分类。
+        ftpError = QFtp::HostNotFound; // 向上层返回 HostNotFound，而不是笼统的连接失败。
+        errorText = QFtp::tr("Host %1 not found").arg(commandSocket.peerName()); // 在错误文本中包含无法解析的目标主机名。
     } else if (e == QTcpSocket::ConnectionRefusedError) {
-        emit connectState(QFtp::Unconnected);
-        emit error(QFtp::ConnectionRefused,
-                    QFtp::tr("Connection refused to host %1").arg(commandSocket.peerName()));
+        ftpError = QFtp::ConnectionRefused; // 将服务器拒绝 TCP 连接映射为 ConnectionRefused。
+        errorText = QFtp::tr("Connection refused to host %1").arg(commandSocket.peerName()); // 在错误文本中保留拒绝连接的目标主机。
     } else if (e == QTcpSocket::SocketTimeoutError) {
-        emit connectState(QFtp::Unconnected);
-        emit error(QFtp::ConnectionRefused,
-                   QFtp::tr("Connection timed out to host %1").arg(commandSocket.peerName()));
-    }
+        ftpError = QFtp::ConnectionRefused; // 保持原有行为，将系统级连接超时归入 ConnectionRefused。
+        errorText = QFtp::tr("Connection timed out to host %1").arg(commandSocket.peerName()); // 在错误文本中指出发生连接超时的目标主机。
+    } else if (e == QTcpSocket::RemoteHostClosedError) { // 非 QUIT 场景下的对端主动关闭需要映射为未连接错误。
+        ftpError = QFtp::NotConnected; // 使用 NotConnected 表示控制通道已经不可用。
+    } // 结束 socket 错误类型到 QFtp 错误类型的映射。
+
+    emit connectState(QFtp::Unconnected); // 无论错误类型如何都先通知上层控制连接已经进入未连接状态。
+    if (operationInProgress) // 只有存在执行中操作时才发送 error，避免空闲断线触发无命令可完成的警告。
+        emit error(ftpError, errorText); // 结束当前命令并返回分类后的错误及详细文本。
+} // 结束控制 socket 错误处理。
+
+void QFtpPI::restartOperationTimer() // 在控制响应、数据读写和连接状态推进时调用，实现无活动超时而非总时长限制。
+{ // 开始刷新操作计时器。
+    if (state != Idle || !currentCmd.isEmpty() || !pendingCommands.isEmpty()) // 只有仍存在连接流程或命令时才计时，空闲连接不触发误报。
+        operationTimer.start(30000); // 每次有效活动重新计时 30 秒，大文件只要持续传输就不会被中断。
+} // 结束操作计时器刷新。
+
+void QFtpPI::operationTimeout() // 30 秒内没有任何控制或数据活动时执行，主动打破永久等待状态。
+{ // 开始处理无活动超时。
+    if (state == Idle && currentCmd.isEmpty() && pendingCommands.isEmpty()) // 若超时信号到达时操作已完成，则无需再生成错误。
+        return; // 空闲状态下直接忽略迟到的超时事件。
+
+    socketErrorReported = true; // 标记本次连接错误已经处理，防止随后 abort 的断开信号重复上报。
+    emit error(QFtp::UnknownError, QFtp::tr("FTP operation timed out")); // 先以明确超时原因结束当前命令，使上层收到 commandFinished(error=true)。
+    commandSocket.abort(); // 中止可能已失去响应的控制连接，释放 socket 并触发未连接状态。
+    dtp.abortConnection(); // 同时中止数据连接，清理 PASV、TLS 握手或文件传输的等待状态。
 }
 
 void QFtpPI::readyRead()
@@ -924,8 +1131,9 @@ void QFtpPI::readyRead()
         return;
 
     while (commandSocket.canReadLine()) {
+        restartOperationTimer(); // 每收到一行有效服务器响应都刷新计时，多行响应和连续命令不会误判为无响应。
         // read line with respect to line continuation
-        QString line = QString::fromLatin1(commandSocket.readLine());
+        QString line = _q_decodeFtpText(commandSocket.readLine()); // 按服务器实际编码解析响应行，保留中文响应内容并避免乱码。
         if (replyText.isEmpty()) {
             if (line.length() < 3) {
                 // protocol error
@@ -941,7 +1149,7 @@ void QFtpPI::readyRead()
                 }
             }
         }
-        QString endOfMultiLine;
+        QString endOfMultiLine(4, QLatin1Char(' ')); // 预先分配四个字符位置，避免对空QString写入索引0到3时触发QCharRef越界警告。
         endOfMultiLine[0] = '0' + replyCode[0];
         endOfMultiLine[1] = '0' + replyCode[1];
         endOfMultiLine[2] = '0' + replyCode[2];
@@ -957,7 +1165,7 @@ void QFtpPI::readyRead()
                 replyText += line;
             if (!commandSocket.canReadLine())
                 return;
-            line = QString::fromLatin1(commandSocket.readLine());
+            line = _q_decodeFtpText(commandSocket.readLine()); // 多行响应同样使用UTF-8优先、GBK回退的解码规则。
             lineLeft4 = line.left(4);
         }
         replyText += line.mid(4); // strip reply code 'xyz '
@@ -1017,7 +1225,15 @@ bool QFtpPI::processReply()
             if (replyCode[0] == 1) {
                 return true;
             } else if (replyCode[0] == 2) {
+                if (ftpConnectionMode == QFtp::ExplicitTls && !commandSocket.isEncrypted()) { // 显式 FTPS 收到 220 且尚未加密时，先执行 AUTH TLS 而不是直接完成连接。
+                    currentCmd = QLatin1String("AUTH TLS\r\n"); // 将内部 AUTH TLS 命令记录为当前命令，便于处理 234 响应及失败原因。
+                    state = Waiting; // 切换到等待服务器响应状态，阻止登录命令在控制通道加密前提前发送。
+                    commandSocket.write(currentCmd.toUtf8()); // AUTH TLS按ASCII兼容的UTF-8发送，同时统一后续中文命令的编码方式。
+                    restartOperationTimer(); // 开始监控 AUTH TLS 响应等待，服务器不答复时会按超时结束连接命令。
+                    return true; // 本次 220 已处理完毕，必须等待 234 和 TLS 握手，不能继续原有连接完成流程。
+                } // 结束显式 FTPS 的 AUTH TLS 发起分支。
                 state = Idle;
+                operationTimer.stop(); // 普通 FTP 或隐式 FTPS 已完成欢迎响应处理，停止连接阶段计时。
                 emit finished(QFtp::tr("Connected to host %1").arg(commandSocket.peerName()));
                 break;
             }
@@ -1050,6 +1266,13 @@ bool QFtpPI::processReply()
 
     // special actions on certain replies
     emit rawFtpReply(replyCodeInt, replyText);
+    if (replyCodeInt == 234 && currentCmd.startsWith(QLatin1String("AUTH TLS"))) { // 服务器同意 AUTH TLS 后，开始在现有控制 socket 上协商 TLS。
+        currentCmd.clear(); // AUTH TLS 的 FTP 命令阶段已结束，后续等待的是加密握手而不是普通响应码。
+        state = Encrypting; // 进入专门加密状态，避免在握手完成前启动登录或其他 FTP 命令。
+        restartOperationTimer(); // 监控 TLS 握手过程，握手无进展时由超时逻辑退出。
+        commandSocket.startClientEncryption(); // 以 TLS 客户端身份升级当前控制连接，并保留服务器地址和 SSL 配置。
+        return true; // 234 已处理完成，后续连接完成通知由 encrypted 槽负责。
+    } // 结束 AUTH TLS 成功响应处理。
     if (rawCommand) {
         rawCommand = false;
     } else if (replyCodeInt == 227) {
@@ -1063,30 +1286,48 @@ bool QFtpPI::processReply()
 #if defined(QFTPPI_DEBUG)
             qDebug("QFtp: bad 227 response -- address and port information missing");
 #endif
-            // this error should be reported
+            emit error(QFtp::UnknownError, QFtp::tr("Invalid passive mode response")); // PASV 响应缺少地址和端口时立即报错，不再继续发送没有数据通道的传输命令。
+            return true; // 无效响应已终结当前操作，停止后续 PASV 状态处理。
         } else {
             QStringList lst = addrPortPattern.capturedTexts();
-            QString host = lst[1] + QLatin1Char('.') + lst[2] + QLatin1Char('.') + lst[3] + QLatin1Char('.') + lst[4];
-            quint16 port = (lst[5].toUInt() << 8) + lst[6].toUInt();
+            const uint port = (lst[5].toUInt() << 8) + lst[6].toUInt(); // 按 FTP 协议将 PASV 响应的两个端口字节组合为实际 TCP 端口。
+            if (port == 0 || port > 65535) { // 拒绝零端口和超出 TCP 端口范围的无效响应。
+                emit error(QFtp::UnknownError, QFtp::tr("Invalid passive mode port")); // 明确报告被动端口错误，避免连接进入不可退出的等待状态。
+                return true; // 当前传输已失败，不再创建数据 socket。
+            } // 结束 PASV 端口合法性检查。
+            // 数据连接统一使用控制连接的对端地址，规避 PASV 返回 NAT 私网地址或与实际服务器不符地址导致的连接失败。
+            const QString host = commandSocket.peerAddress().toString(); // 获取实际建立控制连接的服务器 IP，作为被动数据连接目标地址。
             waitForDtpToConnect = true;
-            dtp.connectToHost(host, port);
+            restartOperationTimer(); // 开始监控被动数据连接的 TCP/TLS 建连过程，防止连接无进展时永久等待。
+            dtp.connectToHost(host, quint16(port), commandSocket.isEncrypted(), // 连接 PASV 数据端口，并继承控制连接当前是否加密的实际状态。
+                              commandSocket.sslConfiguration(), commandSocket.peerName()); // 同时传递控制会话和原始主机名，实现 TLS 复用及正确证书校验。
         }
     } else if (replyCodeInt == 229) {
         // 229 Extended Passive mode OK (|||10982|)
         int portPos = replyText.indexOf(QLatin1Char('('));
-        if (portPos == -1) {
+        if (portPos == -1 || portPos + 1 >= replyText.length()) { // EPSV 响应必须包含左括号及其后的分隔符，否则按无效响应处理。
 #if defined(QFTPPI_DEBUG)
             qDebug("QFtp: bad 229 response -- port information missing");
 #endif
-            // this error should be reported
+            emit error(QFtp::UnknownError, QFtp::tr("Invalid extended passive mode response")); // EPSV 响应结构不完整时立即终止命令，避免访问不存在的参数字段。
+            return true; // 无效 EPSV 响应已处理，不再尝试建立数据连接。
         } else {
             ++portPos;
             QChar delimiter = replyText.at(portPos);
             QStringList epsvParameters = replyText.mid(portPos).split(delimiter);
+            bool portOk = false; // 使用显式转换结果标记，区分端口为零和响应字段不是数字两种情况。
+            const uint port = epsvParameters.size() > 3 // EPSV 按分隔符拆分后，第四个字段才是服务器数据端口。
+                    ? epsvParameters.at(3).toUInt(&portOk) : 0; // 字段存在时转换为无符号整数，字段不足则保留零以触发错误。
+            if (!portOk || port == 0 || port > 65535) { // 同时校验数字格式和 TCP 端口合法范围。
+                emit error(QFtp::UnknownError, QFtp::tr("Invalid extended passive mode port")); // 返回明确的 EPSV 端口错误并结束当前传输。
+                return true; // 不再使用无效端口创建数据连接。
+            } // 结束 EPSV 端口解析与合法性检查。
 
             waitForDtpToConnect = true;
-            dtp.connectToHost(commandSocket.peerAddress().toString(),
-                              epsvParameters.at(3).toInt());
+            restartOperationTimer(); // 启动 EPSV 数据建连阶段的无活动监控，覆盖 TCP 和 TLS 握手。
+            dtp.connectToHost(commandSocket.peerAddress().toString(), quint16(port), // 使用控制连接的实际服务器地址和 EPSV 返回端口建立数据连接。
+                              commandSocket.isEncrypted(), commandSocket.sslConfiguration(), // 继承控制连接的加密状态及 TLS 会话配置。
+                              commandSocket.peerName()); // 保留原始服务器名称用于证书主机名校验。
         }
 
     } else if (replyCodeInt == 230) {
@@ -1165,6 +1406,7 @@ bool QFtpPI::startNextCmd()
 #endif
     if (pendingCommands.isEmpty()) {
         currentCmd.clear();
+        operationTimer.stop(); // 所有原始命令均已完成，停止计时，防止空闲控制连接触发无操作超时。
         emit finished(replyText);
         return false;
     }
@@ -1176,6 +1418,12 @@ bool QFtpPI::startNextCmd()
     // the address/port arguments are edited in.
     QHostAddress address = commandSocket.localAddress();
     if (currentCmd.startsWith(QLatin1String("PORT"))) {
+        if (commandSocket.isEncrypted()) { // 已加密的控制连接若请求 PORT/EPRT，说明调用方尝试使用尚未支持的主动 FTPS。
+            // 当前实现仅支持带 TLS 会话复用的被动 FTPS，主动 FTPS 必须立即返回错误，不能进入无法完成的监听流程。
+            emit error(QFtp::UnknownError, // 将不支持的主动 FTPS 作为当前命令错误上报，而不是永久等待服务器连接。
+                       QFtp::tr("FTPS data connections require passive transfer mode")); // 提示调用方改用 Passive 模式完成加密数据传输。
+            return false; // 不再发送 PORT/EPRT 命令，也不再创建主动模式监听器。
+        } // 结束主动 FTPS 拒绝分支。
         if ((address.protocol() == QTcpSocket::IPv6Protocol) && transferConnectionExtended) {
             int port = dtp.setupListener(address);
             currentCmd = QLatin1String("EPRT |");
@@ -1212,7 +1460,8 @@ bool QFtpPI::startNextCmd()
     qDebug("QFtpPI send: %s", currentCmd.left(currentCmd.length()-2).toLatin1().constData());
 #endif
     state = Waiting;
-    commandSocket.write(currentCmd.toLatin1());
+    commandSocket.write(currentCmd.toUtf8()); // 统一使用UTF-8发送CWD、RETR等命令，确保中文目录和文件名不会在Latin1转换中丢失。
+    restartOperationTimer(); // 每发送一条新 FTP 命令都重新开始无活动计时，确保服务器不响应时能够退出。
     return true;
 }
 
@@ -1236,9 +1485,15 @@ void QFtpPI::dtpConnectState(int s)
             return;
         case QFtpDTP::CsHostNotFound:
         case QFtpDTP::CsConnectionRefused:
-            emit error(QFtp::ConnectionRefused,
-                        QFtp::tr("Connection refused for data connection"));
-            startNextCmd();
+            waitForDtpToConnect = false; // 数据连接失败后清除建连等待标记，防止状态机继续阻止错误收尾。
+            waitForDtpToClose = false; // 同时清除关闭等待标记，确保当前错误可以立即完成而无需等待 disconnected。
+            { // 使用独立作用域保存并清理本次数据连接错误，避免影响后续重试。
+                const QString errorText = dtp.errorMessage().isEmpty() // 优先使用数据 socket 提供的具体错误，缺少描述时使用通用连接拒绝文本。
+                        ? QFtp::tr("Connection refused for data connection") // 没有详细错误时返回默认的数据连接失败原因。
+                        : dtp.errorMessage(); // 保留 TLS 握手、提前关闭或其他网络错误的详细描述。
+                dtp.clearError(); // 上报前清除旧错误，避免下一次数据传输误报上一次失败。
+                emit error(QFtp::ConnectionRefused, errorText); // 立即结束当前命令，不再调用 startNextCmd 造成重复完成或继续传输。
+            } // 结束数据连接错误保存、清理与上报。
             return;
         default:
             return;
@@ -1257,7 +1512,7 @@ class QFtpPrivate
 public:
 
     inline QFtpPrivate(QFtp *owner) : close_waitForStateChange(false), state(QFtp::Unconnected),
-        transferMode(QFtp::Passive), error(QFtp::NoError), q_ptr(owner)
+        transferMode(QFtp::Passive), connectionMode(QFtp::PlainText), error(QFtp::NoError), q_ptr(owner) // 默认保持被动明文 FTP，新增连接模式字段不会影响原有初始化行为。
     { }
 
     ~QFtpPrivate() { while (!pending.isEmpty()) delete pending.takeFirst(); }
@@ -1276,6 +1531,7 @@ public:
     bool close_waitForStateChange;
     QFtp::State state;
     QFtp::TransferMode transferMode;
+    QFtp::ConnectionMode connectionMode; // 保存调用方请求的连接安全模式，供 ConnectToHost 和 Login 排队命令共同使用。
     QFtp::Error error;
     QString errorString;
 
@@ -1640,11 +1896,12 @@ QFtp::QFtp(QObject *parent)
 
     \sa stateChanged() commandStarted() commandFinished()
 */
-int QFtp::connectToHost(const QString &host, quint16 port)
+int QFtp::connectToHost(const QString &host, quint16 port, ConnectionMode mode) // 创建连接命令并记录安全模式，第三个参数默认值保证旧代码无需修改。
 {
     QStringList cmds;
     cmds << host;
     cmds << QString::number((uint)port);
+    d->connectionMode = mode; // 在连接命令执行前保存模式，使紧随其后排队的 login 能自动附加 PBSZ 和 PROT 命令。
     int id = d->addCommand(new QFtpCommand(ConnectToHost, cmds));
     d->pi.transferConnectionExtended = true;
     return id;
@@ -1673,6 +1930,11 @@ int QFtp::login(const QString &user, const QString &password)
     QStringList cmds;
     cmds << (QLatin1String("USER ") + (user.isNull() ? QLatin1String("anonymous") : user) + QLatin1String("\r\n"));
     cmds << (QLatin1String("PASS ") + (password.isNull() ? QLatin1String("anonymous@") : password) + QLatin1String("\r\n"));
+    if (d->connectionMode != PlainText) { // 仅 FTPS 登录需要协商数据通道保护，普通 FTP 不增加额外协议命令。
+        // 按 RFC 4217 在用户认证完成后设置 TLS 缓冲区并启用私有数据通道，确保后续 LIST、RETR、STOR 均加密。
+        cmds << QLatin1String("PBSZ 0\r\n"); // TLS 模式下 PBSZ 必须为零，该命令是服务器接受 PROT 的前置条件。
+        cmds << QLatin1String("PROT P\r\n"); // 请求 Private 保护级别，要求被动数据连接使用 TLS 加密而不是明文传输。
+    } // 结束 FTPS 数据通道保护命令队列。
     return d->addCommand(new QFtpCommand(Login, cmds));
 }
 
@@ -1725,6 +1987,11 @@ int QFtp::setProxy(const QString &host, quint16 port)
     args << host << QString::number(port);
     return d->addCommand(new QFtpCommand(SetProxy, args));
 }
+
+void QFtp::setSslConfiguration(const QSslConfiguration &configuration) // 允许调用方在连接前配置 CA、证书链及对端校验策略。
+{ // 开始设置 QFtp 使用的 SSL 配置。
+    d->pi.setSslConfiguration(configuration); // 将配置交给协议解释器的控制 socket，被动数据连接建立时会自动复制。
+} // 结束 SSL 配置设置。
 
 /*!
     Lists the contents of directory \a dir on the FTP server. If \a
@@ -2226,9 +2493,9 @@ void QFtpPrivate::_q_startNextCommand()
         if (!proxyHost.isEmpty()) {
             host = c->rawCmds[0];
             port = c->rawCmds[1].toUInt();
-            pi.connectToHost(proxyHost, proxyPort);
+            pi.connectToHost(proxyHost, proxyPort, connectionMode); // 使用代理地址发起连接时仍传递请求的安全模式，避免模式在排队执行阶段丢失。
         } else {
-            pi.connectToHost(c->rawCmds[0], c->rawCmds[1].toUInt());
+            pi.connectToHost(c->rawCmds[0], c->rawCmds[1].toUInt(), connectionMode); // 将排队命令中的主机、端口与保存的安全模式一起交给协议连接层。
         }
     } else {
         if (c->command == QFtp::Put) {

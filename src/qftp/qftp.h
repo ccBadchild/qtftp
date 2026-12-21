@@ -1,4 +1,4 @@
-/****************************************************************************
+﻿/****************************************************************************
 **
 ** Copyright (C) 2012 Digia Plc and/or its subsidiary(-ies).
 ** Contact: http://www.qt-project.org/legal
@@ -49,6 +49,7 @@
 QT_BEGIN_NAMESPACE
 
 class QFtpPrivate;
+class QSslConfiguration; // 前置声明 SSL 配置类型，避免在公共头文件中引入完整的 QtNetwork SSL 头文件依赖。
 
 class QFtp : public QObject
 {
@@ -66,6 +67,11 @@ public:
         LoggedIn,
         Closing
     };
+    enum ConnectionMode { // 定义 FTP 控制连接的安全模式，同时决定数据连接是否使用 TLS 加密。
+        PlainText, // 使用传统明文 FTP，保持原有调用方式和默认行为不变。
+        ExplicitTls, // 使用显式 FTPS，先读取 FTP 欢迎响应，再通过 AUTH TLS 升级控制连接。
+        ImplicitTls // 使用隐式 FTPS，TCP 连接建立后立即执行 TLS 握手，通常对应 990 端口。
+    }; // 结束连接安全模式枚举定义。
     enum Error {
         NoError,
         UnknownError,
@@ -100,7 +106,8 @@ public:
     };
 
     int setProxy(const QString &host, quint16 port);
-    int connectToHost(const QString &host, quint16 port=21);
+    void setSslConfiguration(const QSslConfiguration &configuration); // 设置证书校验、CA 等 SSL 参数，供控制连接和后续被动数据连接共同使用。
+    int connectToHost(const QString &host, quint16 port=21, ConnectionMode mode=PlainText); // 按指定安全模式连接服务器，默认仍为普通 FTP 以保持源码兼容。
     int login(const QString &user = QString(), const QString &password = QString());
     int close();
     int setTransferMode(TransferMode mode);
