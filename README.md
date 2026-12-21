@@ -243,7 +243,7 @@ ftp.login(user, password); // FTPS 自动追加 PBSZ 0 / PROT P
 ## 10. 验证记录
 
 - Qt 5.15.2 MSVC2015 x64 Debug/Release 编译通过，无中文乱码；`FtpWork`、`CreateTask` Debug/Release 编译通过。
-- 对 `192.168.0.67`（FileZilla Server 0.9.60 中文版）实测：
+- 对 FileZilla Server 0.9.60 中文版实测：
   - 普通 FTP（21）、显式 FTPS（21）、隐式 FTPS（990）登录、`LIST`、连续下载普通英文文件均成功，SHA-256 一致。
   - 服务端强制校验会话复用，FTPS 每次数据连接均为 `REUSED=1`。
   - 真实中文文件名 `中文测试文件_采集.bin` 在三种协议下均保持正确本地中文文件名与内容哈希，未再出现 QCharRef 警告。
